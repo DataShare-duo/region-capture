@@ -6,7 +6,7 @@ mod recording_finish;
 
 use crate::capture::{Pixels, Rect, desktop_bounds};
 use crate::output::{self, Format, wide};
-use crate::recording::Recording;
+use crate::recording::{GifScale, Recording};
 use overlay::Overlay;
 use pin::Pin;
 use recording_border::RecordingBorder;
@@ -50,6 +50,7 @@ enum Action {
     Gif = 3,
     Pin = 4,
     Cancel = 5,
+    GifScale = 6,
 }
 
 impl Action {
@@ -60,6 +61,7 @@ impl Action {
             3 => Some(Self::Gif),
             4 => Some(Self::Pin),
             5 => Some(Self::Cancel),
+            6 => Some(Self::GifScale),
             _ => None,
         }
     }
@@ -123,6 +125,7 @@ pub(crate) fn run() -> io::Result<()> {
         overlay: None,
         previous_focus: null_mut(),
         pins: Vec::new(),
+        gif_scale: GifScale::default(),
         recording: None,
         recording_border: None,
         exiting: false,
@@ -154,6 +157,7 @@ struct App {
     overlay: Option<Overlay>,
     previous_focus: HWND,
     pins: Vec<Pin>,
+    gif_scale: GifScale,
     recording: Option<Recording>,
     recording_border: Option<RecordingBorder>,
     exiting: bool,
@@ -192,7 +196,7 @@ impl App {
         } else if self.overlay.is_none() {
             self.previous_focus = unsafe { GetForegroundWindow() };
             unsafe { DwmFlush() };
-            match Overlay::open(self.hwnd, desktop_bounds()) {
+            match Overlay::open(self.hwnd, desktop_bounds(), self.gif_scale) {
                 Ok(overlay) => self.overlay = Some(overlay),
                 Err(error) => error_message(self.hwnd, &format!("无法读取桌面画面\n{error}")),
             }
@@ -217,6 +221,16 @@ impl App {
         let Some(rect) = overlay.selected_rect() else {
             return;
         };
+        if action == Action::GifScale {
+            match overlay.choose_gif_scale(rect) {
+                Ok(Some(scale)) => self.gif_scale = scale,
+                Ok(None) => {}
+                Err(error) => {
+                    error_message(self.hwnd, &format!("无法打开 GIF 分辨率选项\n{error}"))
+                }
+            }
+            return;
+        }
         let dpi = overlay.dpi();
         let pixels = if action == Action::Gif {
             None
@@ -253,7 +267,7 @@ impl App {
         }
         let border = RecordingBorder::open(self.hwnd, rect, dpi);
         unsafe { DwmFlush() };
-        match Recording::start(rect, border.finish_button_bounds()) {
+        match Recording::start(rect, border.finish_button_bounds(), self.gif_scale) {
             Ok(recording) => {
                 self.recording = Some(recording);
                 self.recording_border = Some(border);

@@ -2,6 +2,7 @@ use super::appearance::{ACCENT, OUTLINE, PANEL, TEXT, fill, outline_thickness, s
 use super::{Action, TITLE, WM_SELECTION, register_window, window_state};
 use crate::capture::{Pixels, Rect, Surface, color, monitor_work_area};
 use crate::output::wide;
+use crate::recording::GifScale;
 use std::cell::Cell;
 use std::io;
 use std::mem::zeroed;
@@ -16,12 +17,33 @@ use windows_sys::Win32::UI::WindowsAndMessaging::*;
 use windows_sys::{core::PCWSTR, w};
 
 const CLASS: PCWSTR = w!("RegionCapture.Selection");
-const BUTTONS: [(Action, &str); 4] = [
-    (Action::Copy, "复制  C"),
-    (Action::Png, "存 PNG  S"),
-    (Action::Gif, "录 GIF  G"),
-    (Action::Pin, "贴图  P"),
+const BUTTONS: [(Action, i32); 5] = [
+    (Action::Copy, 98),
+    (Action::Png, 98),
+    (Action::Gif, 98),
+    (Action::GifScale, 106),
+    (Action::Pin, 98),
 ];
+
+#[derive(Clone, Copy)]
+struct Toolbar {
+    bounds: Rect,
+    widths: [i32; BUTTONS.len()],
+}
+
+impl Toolbar {
+    fn buttons(self) -> impl Iterator<Item = (Action, Rect)> {
+        let mut left = self.bounds.left;
+        BUTTONS
+            .into_iter()
+            .zip(self.widths)
+            .map(move |((action, _), width)| {
+                let button = Rect::sized(left, self.bounds.top, width, self.bounds.height());
+                left += width;
+                (action, button)
+            })
+    }
+}
 
 pub(super) fn register() -> io::Result<()> {
     register_window(CLASS, Some(procedure), IDC_CROSS)
@@ -33,7 +55,7 @@ pub(super) struct Overlay {
 }
 
 impl Overlay {
-    pub fn open(owner: HWND, desktop: Rect) -> io::Result<Self> {
+    pub fn open(owner: HWND, desktop: Rect, gif_scale: GifScale) -> io::Result<Self> {
         let mut snapshot = Surface::new(desktop.width(), desktop.height())?;
         snapshot.grab(desktop)?;
         let mut dimmed = Surface::new(desktop.width(), desktop.height())?;
@@ -55,6 +77,7 @@ impl Overlay {
             selection: Cell::new(None),
             pressed: Cell::new(None),
             hovered: Cell::new(None),
+            gif_scale: Cell::new(gif_scale),
         });
         let hwnd = unsafe {
             CreateWindowExW(
@@ -100,6 +123,65 @@ impl Overlay {
             .get()
             .map(|rect| self.canvas.snapshot.crop(rect))
     }
+
+    pub fn choose_gif_scale(&self, rect: Rect) -> io::Result<Option<GifScale>> {
+        let Some((_, button)) = self.canvas.toolbar(self.hwnd).and_then(|toolbar| {
+            toolbar
+                .buttons()
+                .find(|(action, _)| *action == Action::GifScale)
+        }) else {
+            return Ok(None);
+        };
+        let menu = unsafe { CreatePopupMenu() };
+        if menu.is_null() {
+            return Err(io::Error::last_os_error());
+        }
+        let current = self.canvas.gif_scale.get();
+        for scale in GifScale::OPTIONS {
+            let (width, height) = scale.dimensions(rect);
+            let original = if scale == GifScale::Original {
+                "原始 "
+            } else {
+                ""
+            };
+            let title = wide(&format!(
+                "{original}{}%   ·   {width} × {height}",
+                scale.percent()
+            ));
+            let flags = if scale == current {
+                MF_CHECKED
+            } else {
+                MF_STRING
+            };
+            if unsafe { AppendMenuW(menu, flags, scale.percent() as usize, title.as_ptr()) } == 0 {
+                let error = io::Error::last_os_error();
+                unsafe { DestroyMenu(menu) };
+                return Err(error);
+            }
+        }
+        let button = button.offset(self.canvas.desktop.left, self.canvas.desktop.top);
+        let selected = unsafe {
+            let command = TrackPopupMenu(
+                menu,
+                TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTALIGN | TPM_RIGHTBUTTON,
+                button.right,
+                button.bottom,
+                0,
+                self.hwnd,
+                null(),
+            );
+            DestroyMenu(menu);
+            command
+        };
+        let selected = GifScale::OPTIONS
+            .into_iter()
+            .find(|scale| i32::from(scale.percent()) == selected);
+        if let Some(scale) = selected {
+            self.canvas.gif_scale.set(scale);
+            invalidate(self.hwnd);
+        }
+        Ok(selected)
+    }
 }
 
 impl Drop for Overlay {
@@ -122,6 +204,7 @@ struct Canvas {
     selection: Cell<Option<Rect>>,
     pressed: Cell<Option<Action>>,
     hovered: Cell<Option<Action>>,
+    gif_scale: Cell<GifScale>,
 }
 
 impl Canvas {
@@ -133,7 +216,7 @@ impl Canvas {
         monitor_work_area(point).offset(-self.desktop.left, -self.desktop.top)
     }
 
-    fn toolbar(&self, hwnd: HWND) -> Option<Rect> {
+    fn toolbar(&self, hwnd: HWND) -> Option<Toolbar> {
         if self.anchor.get().is_some() {
             return None;
         }
@@ -142,8 +225,9 @@ impl Canvas {
             x: rect.right - 1,
             y: rect.bottom - 1,
         });
-        let button_width = scaled(hwnd, 98).min(work.width() / BUTTONS.len() as i32);
-        let width = button_width * BUTTONS.len() as i32;
+        let max_button_width = work.width() / BUTTONS.len() as i32;
+        let widths = BUTTONS.map(|(_, dip)| scaled(hwnd, dip).min(max_button_width));
+        let width: i32 = widths.iter().sum();
         let height = scaled(hwnd, 40).min(work.height());
         let gap = scaled(hwnd, 7);
         let x = (rect.right - width).clamp(work.left, work.right - width);
@@ -152,12 +236,10 @@ impl Canvas {
         } else {
             rect.top - gap - height
         };
-        Some(Rect::sized(
-            x,
-            y.clamp(work.top, work.bottom - height),
-            width,
-            height,
-        ))
+        Some(Toolbar {
+            bounds: Rect::sized(x, y.clamp(work.top, work.bottom - height), width, height),
+            widths,
+        })
     }
 
     fn size_label(&self, hwnd: HWND, rect: Rect, toolbar: Option<Rect>) -> Rect {
@@ -192,13 +274,10 @@ impl Canvas {
     }
 
     fn action_at(&self, hwnd: HWND, point: POINT) -> Option<Action> {
-        let bar = self.toolbar(hwnd)?;
-        if bar.contains(point.x, point.y) {
-            let index = (point.x - bar.left) * BUTTONS.len() as i32 / bar.width();
-            BUTTONS.get(index as usize).map(|(action, _)| *action)
-        } else {
-            None
-        }
+        self.toolbar(hwnd)?
+            .buttons()
+            .find(|(_, button)| button.contains(point.x, point.y))
+            .map(|(action, _)| action)
     }
 
     fn send(&self, action: Action) {
@@ -247,7 +326,7 @@ impl Canvas {
                 self.snapshot.paint(dc, visible);
             }
             draw_outline(dc, hwnd, rect);
-            let label = self.size_label(hwnd, rect, toolbar);
+            let label = self.size_label(hwnd, rect, toolbar.map(|bar| bar.bounds));
             fill(dc, label, PANEL);
             text(dc, label, &format!("{} × {}", rect.width(), rect.height()));
         } else if self.anchor.get().is_none() {
@@ -268,20 +347,22 @@ impl Canvas {
             text(dc, hint, "拖动鼠标框选   Esc 取消");
         }
         if let Some(bar) = toolbar {
-            fill(dc, bar, PANEL);
-            let button_width = bar.width() / BUTTONS.len() as i32;
-            for (index, (action, label)) in BUTTONS.iter().enumerate() {
-                let bounds = Rect::sized(
-                    bar.left + index as i32 * button_width,
-                    bar.top,
-                    button_width,
-                    bar.height(),
-                );
-                if self.hovered.get() == Some(*action) {
+            fill(dc, bar.bounds, PANEL);
+            let gif_scale = format!("分辨率 {}% ▾", self.gif_scale.get().percent());
+            for (action, bounds) in bar.buttons() {
+                if self.hovered.get() == Some(action) {
                     fill(dc, bounds, color(47, 67, 87));
-                } else if *action == Action::Gif {
+                } else if action == Action::Gif {
                     fill(dc, bounds, color(24, 73, 85));
                 }
+                let label = match action {
+                    Action::Copy => "复制  C",
+                    Action::Png => "存 PNG  S",
+                    Action::Gif => "录 GIF  G",
+                    Action::GifScale => &gif_scale,
+                    Action::Pin => "贴图  P",
+                    Action::Cancel => continue,
+                };
                 text(dc, bounds, label);
             }
         }
@@ -394,7 +475,7 @@ unsafe extern "system" fn procedure(
                 if canvas.hovered.replace(hovered) != hovered
                     && let Some(bar) = canvas.toolbar(hwnd)
                 {
-                    unsafe { InvalidateRect(hwnd, &bar.into(), 0) };
+                    unsafe { InvalidateRect(hwnd, &bar.bounds.into(), 0) };
                 }
             }
         }

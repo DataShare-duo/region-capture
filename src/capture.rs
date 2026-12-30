@@ -207,6 +207,30 @@ impl Surface {
         }
     }
 
+    pub fn scale_from(&mut self, source: &Self) -> io::Result<()> {
+        unsafe {
+            if SetStretchBltMode(self.dc, HALFTONE) == 0
+                || SetBrushOrgEx(self.dc, 0, 0, null_mut()) == 0
+                || StretchBlt(
+                    self.dc,
+                    0,
+                    0,
+                    self.width,
+                    self.height,
+                    source.dc,
+                    0,
+                    0,
+                    source.width,
+                    source.height,
+                    SRCCOPY,
+                ) == 0
+            {
+                return Err(io::Error::last_os_error());
+            }
+        }
+        Ok(())
+    }
+
     pub fn pixels(&self) -> &[u8] {
         unsafe {
             // GDI must finish drawing into the DIB before Rust reads its bytes.

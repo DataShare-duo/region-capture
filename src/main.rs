@@ -1,6 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod capture;
+mod gif_encoding;
 mod output;
 mod recording;
 mod ui;

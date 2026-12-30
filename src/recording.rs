@@ -1,5 +1,5 @@
-use crate::capture::{Rect, Surface, rgb};
-use gif::{DisposalMethod, Encoder, Frame, Repeat};
+use crate::capture::{Rect, Surface};
+use crate::gif_encoding::GifWriter;
 use std::cell::RefCell;
 use std::io::{self, BufWriter, Write};
 use std::ptr::null_mut;
@@ -13,6 +13,35 @@ use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
 const FRAME_INTERVAL: Duration = Duration::from_millis(100);
 const RING_LIFETIME: Duration = Duration::from_millis(300);
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+#[repr(u16)]
+pub(crate) enum GifScale {
+    Original = 100,
+    #[default]
+    ThreeQuarters = 75,
+    Half = 50,
+    Quarter = 25,
+}
+
+impl GifScale {
+    pub const OPTIONS: [Self; 4] = [
+        Self::Original,
+        Self::ThreeQuarters,
+        Self::Half,
+        Self::Quarter,
+    ];
+
+    pub fn percent(self) -> u16 {
+        self as u16
+    }
+
+    pub fn dimensions(self, rect: Rect) -> (i32, i32) {
+        let scaled =
+            |pixels| ((i64::from(pixels) * i64::from(self.percent()) + 50) / 100).max(1) as i32;
+        (scaled(rect.width()), scaled(rect.height()))
+    }
+}
 
 struct Click {
     x: i32,
@@ -102,9 +131,10 @@ pub(crate) struct Recording {
 }
 
 impl Recording {
-    pub fn start(rect: Rect, finish_button: Option<Rect>) -> io::Result<Self> {
-        let width = u16::try_from(rect.width()).map_err(io::Error::other)?;
-        let height = u16::try_from(rect.height()).map_err(io::Error::other)?;
+    pub fn start(rect: Rect, finish_button: Option<Rect>, scale: GifScale) -> io::Result<Self> {
+        let (width, height) = scale.dimensions(rect);
+        let width = u16::try_from(width).map_err(io::Error::other)?;
+        let height = u16::try_from(height).map_err(io::Error::other)?;
         let (stop, stopped) = mpsc::channel();
         let (result, recorded) = mpsc::channel();
         let (send_click, clicks) = mpsc::sync_channel(128);
@@ -158,31 +188,8 @@ impl Drop for Recording {
     }
 }
 
-struct Pending {
-    bgra: Vec<u8>,
-    since: u64,
-}
-
 fn ticks(elapsed: Duration) -> u64 {
     ((elapsed.as_micros() + 5_000) / 10_000) as u64
-}
-
-fn write_frame(
-    encoder: &mut Encoder<impl Write>,
-    width: u16,
-    height: u16,
-    pending: Pending,
-    end: u64,
-) -> io::Result<()> {
-    let mut frame = Frame::from_rgb_speed(width, height, &rgb(&pending.bgra), 10);
-    frame.dispose = DisposalMethod::Keep;
-    let mut remaining = end.saturating_sub(pending.since).max(1);
-    while remaining > 0 {
-        frame.delay = remaining.min(u64::from(u16::MAX)) as u16;
-        encoder.write_frame(&frame).map_err(io::Error::other)?;
-        remaining -= u64::from(frame.delay);
-    }
-    Ok(())
 }
 
 fn record_gif(
@@ -194,17 +201,16 @@ fn record_gif(
     finish_button: Option<Rect>,
 ) -> io::Result<NamedTempFile> {
     let mut surface = Surface::new(rect.width(), rect.height())?;
+    let (output_width, output_height) = (i32::from(width), i32::from(height));
+    let mut scaled = ((output_width, output_height) != (rect.width(), rect.height()))
+        .then(|| Surface::new(output_width, output_height))
+        .transpose()?;
     let mut file = Builder::new()
         .prefix("region-capture-")
         .suffix(".gif")
         .tempfile()?;
-    let mut encoder = Encoder::new(BufWriter::new(file.as_file_mut()), width, height, &[])
-        .map_err(io::Error::other)?;
-    encoder
-        .set_repeat(Repeat::Infinite)
-        .map_err(io::Error::other)?;
+    let mut encoder = GifWriter::new(BufWriter::new(file.as_file_mut()), width, height)?;
     let started = Instant::now();
-    let mut pending: Option<Pending> = None;
     let mut active_clicks = Vec::<Click>::new();
     let end = loop {
         let sampled = Instant::now();
@@ -215,30 +221,20 @@ fn record_gif(
             surface.draw_click(click.x, click.y);
         }
         surface.draw_pointer(rect, finish_button);
-        let pixels = surface.pixels();
-        if pending.as_ref().is_none_or(|frame| frame.bgra != pixels) {
-            let sample_tick = ticks(sampled.duration_since(started));
-            let since = if let Some(frame) = pending.take() {
-                write_frame(&mut encoder, width, height, frame, sample_tick)?;
-                sample_tick
-            } else {
-                0
-            };
-            pending = Some(Pending {
-                bgra: pixels.to_vec(),
-                since,
-            });
-        }
+        let pixels = if let Some(scaled) = &mut scaled {
+            scaled.scale_from(&surface)?;
+            scaled.pixels()
+        } else {
+            surface.pixels()
+        };
+        encoder.sample(pixels, ticks(sampled.duration_since(started)))?;
         match stopped.recv_timeout(FRAME_INTERVAL.saturating_sub(sampled.elapsed())) {
             Ok(stopped_at) => break ticks(stopped_at.saturating_duration_since(started)),
             Err(RecvTimeoutError::Disconnected) => break ticks(started.elapsed()),
             Err(RecvTimeoutError::Timeout) => {}
         }
     };
-    if let Some(frame) = pending {
-        write_frame(&mut encoder, width, height, frame, end)?;
-    }
-    encoder.into_inner().map_err(io::Error::other)?.flush()?;
+    encoder.finish(end)?.flush()?;
     Ok(file)
 }
 
@@ -247,32 +243,15 @@ mod tests {
     use super::*;
 
     #[test]
-    fn gif_keeps_elapsed_time_across_slow_frames() {
-        let mut bytes = Vec::new();
-        {
-            let mut encoder = Encoder::new(&mut bytes, 1, 1, &[]).unwrap();
-            let changes = [(0, 112, 0), (112, 361, 255), (361, 45_012, 0)];
-            for (before, after, red) in changes {
-                write_frame(
-                    &mut encoder,
-                    1,
-                    1,
-                    Pending {
-                        bgra: vec![0, 0, red, 255],
-                        since: ticks(Duration::from_millis(before)),
-                    },
-                    ticks(Duration::from_millis(after)),
-                )
-                .unwrap();
-            }
-        }
-        let mut decoded = gif::DecodeOptions::new()
-            .read_info(io::Cursor::new(bytes))
-            .unwrap();
-        let mut delays = Vec::new();
-        while let Some(frame) = decoded.read_next_frame().unwrap() {
-            delays.push(frame.delay);
-        }
-        assert_eq!(delays, [11, 25, 4_465]);
+    fn resolutions_round_odd_dimensions_without_empty_output() {
+        let rect = Rect::sized(-100, 0, 819, 725);
+        assert_eq!(GifScale::Original.dimensions(rect), (819, 725));
+        assert_eq!(GifScale::ThreeQuarters.dimensions(rect), (614, 544));
+        assert_eq!(GifScale::Half.dimensions(rect), (410, 363));
+        assert_eq!(GifScale::Quarter.dimensions(rect), (205, 181));
+        assert_eq!(
+            GifScale::Quarter.dimensions(Rect::sized(0, 0, 1, 1)),
+            (1, 1)
+        );
     }
 }
